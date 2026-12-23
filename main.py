@@ -1,12 +1,16 @@
 import logging
 from typing import List, Optional
 from playwright.sync_api import sync_playwright, Page
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, fields
 import pandas as pd
 import argparse
 import platform
 import time
 import os
+
+# The place detail panel contains several <h1> elements (e.g. "Resultados",
+# an empty one, and the actual place title). Target the place title by class.
+NAME_XPATH = '//div[@role="main"]//h1[contains(@class, "DUwDvf")]'
 
 @dataclass
 class Place:
@@ -37,9 +41,33 @@ def extract_text(page: Page, xpath: str) -> str:
         logging.warning(f"Failed to extract text for xpath {xpath}: {e}")
     return ""
 
+def parse_reviews_count(raw: str) -> Optional[int]:
+    """Parse review counts such as '1,085', '1.085', '(1 085)' or '1.1K'."""
+    text = raw.replace('\xa0', '').replace(' ', '').replace('(', '').replace(')', '').strip()
+    if not text:
+        return None
+    multiplier = 1
+    last = text[-1].lower()
+    if last == 'k':
+        multiplier = 1_000
+        text = text[:-1]
+    elif last == 'm':
+        multiplier = 1_000_000
+        text = text[:-1]
+    try:
+        if multiplier > 1:
+            # Abbreviated values may use a dot or comma as decimal separator.
+            return int(float(text.replace(',', '.')) * multiplier)
+        # Otherwise separators are thousands separators: strip all non-digits.
+        digits = ''.join(ch for ch in text if ch.isdigit())
+        return int(digits) if digits else None
+    except (ValueError, TypeError):
+        return None
+
+
 def extract_place(page: Page) -> Place:
     # XPaths
-    name_xpath = '//div[@class="TIHn2 "]//h1[@class="DUwDvf lfPIob"]'
+    name_xpath = NAME_XPATH
     address_xpath = '//button[@data-item-id="address"]//div[contains(@class, "fontBodyMedium")]'
     website_xpath = '//a[@data-item-id="authority"]//div[contains(@class, "fontBodyMedium")]'
     phone_number_xpath = '//button[contains(@data-item-id, "phone:tel:")]//div[contains(@class, "fontBodyMedium")]'
@@ -64,11 +92,9 @@ def extract_place(page: Page) -> Place:
     # Reviews Count
     reviews_count_raw = extract_text(page, reviews_count_xpath)
     if reviews_count_raw:
-        try:
-            temp = reviews_count_raw.replace('\xa0', '').replace('(','').replace(')','').replace(',','')
-            place.reviews_count = int(temp)
-        except Exception as e:
-            logging.warning(f"Failed to parse reviews count: {e}")
+        place.reviews_count = parse_reviews_count(reviews_count_raw)
+        if place.reviews_count is None:
+            logging.warning(f"Failed to parse reviews count: {reviews_count_raw!r}")
     # Reviews Average
     reviews_avg_raw = extract_text(page, reviews_average_xpath)
     if reviews_avg_raw:
@@ -123,45 +149,73 @@ def scrape_places(search_for: str, total: int) -> List[Place]:
             page.wait_for_timeout(1000)
             page.locator("//form[contains(@jsaction,'searchboxFormSubmit')]//input[@name='q']").fill(search_for)
             page.keyboard.press("Enter")
-            page.wait_for_selector('//a[contains(@href, "https://www.google.com/maps/place")]')
-            page.hover('//a[contains(@href, "https://www.google.com/maps/place")]')
-            previously_counted = 0
-            while True:
-                page.mouse.wheel(0, 10000)
-                page.wait_for_selector('//a[contains(@href, "https://www.google.com/maps/place")]')
-                found = page.locator('//a[contains(@href, "https://www.google.com/maps/place")]').count()
-                logging.info(f"Currently Found: {found}")
-                if found >= total:
-                    break
-                if found == previously_counted:
-                    logging.info("Arrived at all available")
-                    break
-                previously_counted = found
-            listings = page.locator('//a[contains(@href, "https://www.google.com/maps/place")]').all()[:total]
+            place_links = '//a[contains(@href, "https://www.google.com/maps/place")]'
+            page.wait_for_selector(place_links)
+            page.hover(place_links)
+            feed = page.locator('div[role="feed"]')
+
+            def count_links() -> int:
+                return page.locator(place_links).count()
+
+            def scroll_feed():
+                if feed.count() > 0:
+                    feed.evaluate("el => el.scrollTo(0, el.scrollHeight)")
+                else:
+                    page.mouse.wheel(0, 10000)
+
+            stable_rounds = 0
+            found = count_links()
+            logging.info(f"Currently Found: {found}")
+            while found < total:
+                scroll_feed()
+                # Wait for lazy-loaded results to appear instead of counting immediately.
+                deadline = time.time() + 4.0
+                new_found = found
+                while time.time() < deadline:
+                    page.wait_for_timeout(300)
+                    new_found = count_links()
+                    if new_found > found:
+                        break
+                if new_found > found:
+                    stable_rounds = 0
+                    found = new_found
+                    logging.info(f"Currently Found: {found}")
+                else:
+                    stable_rounds += 1
+                    if stable_rounds >= 3:
+                        logging.info("Arrived at all available")
+                        break
+                    page.wait_for_timeout(1000)
+
+            listings = page.locator(place_links).all()[:total]
             listings = [listing.locator("xpath=..") for listing in listings]
             logging.info(f"Total Found: {len(listings)}")
             for idx, listing in enumerate(listings):
-                try:
-                    listing.click()
-                    page.wait_for_selector('//div[@class="TIHn2 "]//h1[@class="DUwDvf lfPIob"]', timeout=10000)
-                    time.sleep(1.5)  # Give time for details to load
-                    place = extract_place(page)
-                    if place.name:
-                        places.append(place)
-                    else:
-                        logging.warning(f"No name found for listing {idx+1}, skipping.")
-                except Exception as e:
-                    logging.warning(f"Failed to extract listing {idx+1}: {e}")
+                for attempt in range(2):
+                    try:
+                        listing.click()
+                        page.wait_for_selector(NAME_XPATH, timeout=10000)
+                        page.wait_for_timeout(1500)  # Give time for details to load
+                        place = extract_place(page)
+                        if place.name:
+                            places.append(place)
+                        else:
+                            logging.warning(f"No name found for listing {idx+1}, skipping.")
+                        break
+                    except Exception as e:
+                        if attempt == 0:
+                            logging.warning(f"Retrying listing {idx+1} after error: {e}")
+                            page.wait_for_timeout(1000)
+                        else:
+                            logging.warning(f"Failed to extract listing {idx+1}: {e}")
         finally:
             browser.close()
     return places
 
 def save_places_to_csv(places: List[Place], output_path: str = "result.csv", append: bool = False):
-    df = pd.DataFrame([asdict(place) for place in places])
+    columns = [f.name for f in fields(Place)]
+    df = pd.DataFrame([asdict(place) for place in places], columns=columns)
     if not df.empty:
-        for column in df.columns:
-            if df[column].nunique() == 1:
-                df.drop(column, axis=1, inplace=True)
         file_exists = os.path.isfile(output_path)
         mode = "a" if append else "w"
         header = not (append and file_exists)
